@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Hazard Hunter — Dyna‑Q (Planning vs Model‑Free)</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#0f1730; --ink:#e8eefc; --muted:#9fb3ff; --accent:#7ee787; --warn:#ff7b72; --gold:#ffd166;
+    --grid:#1a264a; --safe:#152347; --haz:#ff6b6b; --goal:#7ee787; --start:#ffd166; --coin:#f5a524;
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);font:14px/1.35 system-ui,-apple-system,Segoe UI,Roboto,Arial}
+  #wrap{position:fixed; inset:0; display:grid; grid-template-columns:minmax(300px, 360px) 1fr; gap:0}
+  aside{background:var(--panel); border-right:1px solid #101a36; display:flex; flex-direction:column;}
+  header{padding:14px 16px; border-bottom:1px solid #101a36}
+  header h1{font-size:16px;margin:0 0 6px}
+  header p{margin:0;color:var(--muted)}
+  .controls{padding:12px 16px; display:grid; gap:12px; align-content:start}
+  .row{display:grid; grid-template-columns: 1fr auto; gap:10px; align-items:center}
+  .row label{font-size:12px; color:var(--muted)}
+  .row input[type=range]{width:100%}
+  .row .val{min-width:48px; text-align:right; font-feature-settings:"tnum" 1, "ss01" 1}
+  .btns{display:flex; gap:8px; flex-wrap:wrap}
+  button{background:#12214a; color:var(--ink); border:1px solid #1c2b57; padding:8px 10px; border-radius:10px; cursor:pointer}
+  button:hover{filter:brightness(1.1)}
+  .switch{display:flex; align-items:center; gap:8px}
+  .switch input{accent-color:var(--accent)}
+  .metrics{padding:12px 16px; border-top:1px solid #101a36; margin-top:auto}
+  .metrics h3{margin:6px 0 10px; font-size:13px; color:var(--muted)}
+  .grid{display:grid; grid-template-columns: 1fr 240px; grid-template-rows:auto 1fr; gap:8px; padding:10px}
+  .grid h3{margin:8px 0 0; font-size:12px; color:var(--muted)}
+  .panel{background:#0c1533; border:1px solid #101a36; border-radius:12px; padding:8px}
+  canvas{display:block; width:100%; height:auto; image-rendering:pixelated; background:#0b132b; border-radius:10px}
+  .legend{display:flex; gap:10px; flex-wrap:wrap; padding:4px 8px; color:#c9d7ff; font-size:12px}
+  .leg{display:flex; align-items:center; gap:6px}
+  .dot{width:12px;height:12px;border-radius:3px;display:inline-block}
+  .mini{display:grid; grid-template-columns: 1fr; gap:8px}
+  .mono{font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <aside>
+    <header>
+      <h1>Hazard Hunter — <span style="color:var(--accent)">Dyna‑Q</span></h1>
+      <p>Compare planning (n) vs model‑free on a repeating grid room.</p>
+    </header>
+    <div class="controls">
+      <div class="row"><label>ε (explore)</label><span class="val" id="valEps">0.10</span></div>
+      <input id="eps" type="range" min="0" max="0.5" step="0.01" value="0.10" />
+      <div class="row"><label>α (learn rate)</label><span class="val" id="valAlpha">0.20</span></div>
+      <input id="alpha" type="range" min="0.01" max="0.6" step="0.01" value="0.20" />
+      <div class="row"><label>γ (discount)</label><span class="val" id="valGamma">0.97</span></div>
+      <input id="gamma" type="range" min="0.80" max="0.999" step="0.001" value="0.97" />
+      <div class="row"><label>Planning steps n</label><span class="val" id="valPlan">20</span></div>
+      <input id="plan" type="range" min="0" max="60" step="1" value="20" />
+      <div class="row"><label>Speed (steps/sec)</label><span class="val" id="valSpeed">30</span></div>
+      <input id="speed" type="range" min="1" max="120" step="1" value="30" />
+      <div class="switch"><input id="shaping" type="checkbox"><label for="shaping">+1 reward for revealing new safe tiles</label></div>
+      <div class="switch"><input id="showModel" type="checkbox" checked><label for="showModel">Show model risk heatmap</label></div>
+      <div class="btns">
+        <button id="btnResetAgent">Reset Agent</button>
+        <button id="btnResetWorld">New Room</button>
+        <button id="btnPause">Pause</button>
+      </div>
+      <div class="legend panel">
+        <div class="leg"><span class="dot" style="background:var(--start)"></span>Start</div>
+        <div class="leg"><span class="dot" style="background:var(--goal)"></span>Goal</div>
+        <div class="leg"><span class="dot" style="background:var(--haz)"></span>Hazard</div>
+        <div class="leg"><span class="dot" style="background:var(--coin)"></span>Coin</div>
+        <div class="leg"><span class="dot" style="background:#2a3d78"></span>Unknown</div>
+        <div class="leg"><span class="dot" style="background:#1e2d5c"></span>Safe</div>
+      </div>
+    </div>
+    <div class="metrics">
+      <h3>Episode Stats</h3>
+      <div class="mono" id="stats"></div>
+    </div>
+  </aside>
+  <main style="overflow:auto">
+    <div class="grid">
+      <div class="panel" style="grid-column:1 / 2;">
+        <h3>World</h3>
+        <canvas id="world" width="600" height="600"></canvas>
+      </div>
+      <div class="mini" style="grid-column:2 / 3;">
+        <div class="panel">
+          <h3>Visit Heatmap</h3>
+          <canvas id="visit" width="240" height="240"></canvas>
+        </div>
+        <div class="panel">
+          <h3>Model Hazard Risk</h3>
+          <canvas id="risk" width="240" height="240"></canvas>
+        </div>
+      </div>
+      <div class="panel" style="grid-column:1 / 3;">
+        <h3>Notes</h3>
+        <div style="color:var(--muted)">
+          Dyna‑Q = online TD updates + a learned model <em>and</em> n planning updates per step from that model. Increase <b>Planning n</b> to watch convergence speed up across episodes.
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+(function(){
+  // ===== Config =====
+  const CFG = {
+    N: 10,                 // grid size (NxN)
+    COINS: 6,              // coins per episode
+    STEP_PENALTY: -1,
+    REWARD_GOAL: 100,
+    PENALTY_HAZARD: -100,
+    EPISODE_STEP_LIMIT: 200,
+    START: {x:0,y:9},
+    GOAL: {x:9,y:0}
+  };
+
+  // ===== Environment (repeating distribution) =====
+  class Room {
+    constructor(N){
+      this.N = N;
+      this.start = {...CFG.START};
+      this.goal = {...CFG.GOAL};
+      // Hazard prior: corridor along diagonal is safer; corners riskier
+      this.prior = Array.from({length:N}, (_,y)=>Array.from({length:N}, (_,x)=>{
+        const dx = Math.abs(x - y);
+        const base = 0.25 + 0.03*Math.hypot(x-(N-1)/2, y-(N-1)/2); // center a bit riskier
+        return Math.min(0.45, Math.max(0.05, base + 0.02*dx));
+      }));
+      this.sample();
+      this.ensureSolvable();
+      this.placeCoins(CFG.COINS);
+      this.resetDiscovery();
+    }
+    sample(){
+      const N = this.N;
+      this.haz = Array.from({length:N}, (_,y)=>Array.from({length:N}, (_,x)=>{
+        if ((x===this.start.x && y===this.start.y) || (x===this.goal.x && y===this.goal.y)) return 0;
+        return Math.random() < this.prior[y][x] ? 1 : 0;
+      }));
+    }
+    ensureSolvable(maxTries=200){
+      let tries=0;
+      while(tries++<maxTries){
+        if (this.hasSafePath()) return;
+        this.sample();
+      }
+      // As fallback, carve a simple Manhattan path
+      const {start, goal} = this; const N=this.N;
+      for(let y=0;y<N;y++) for(let x=0;x<N;x++) if(!(x===start.x&&y===start.y) && !(x===goal.x&&y===goal.y)) this.haz[y][x] = Math.random()<0.35?1:0;
+      let x = start.x, y = start.y;
+      while (x<goal.x){ x++; this.haz[y][x]=0; }
+      while (y>goal.y){ y--; this.haz[y][x]=0; }
+    }
+    hasSafePath(){
+      const N=this.N; const q=[[this.start.x,this.start.y]]; const seen=new Set([this.start.x+","+this.start.y]);
+      const dirs=[[1,0],[-1,0],[0,1],[0,-1]];
+      while(q.length){
+        const [x,y]=q.shift();
+        if (x===this.goal.x&&y===this.goal.y) return true;
+        for(const [dx,dy] of dirs){
+          const nx=x+dx, ny=y+dy; if(nx<0||ny<0||nx>=N||ny>=N) continue;
+          if(this.haz[ny][nx]) continue;
+          const k=nx+","+ny; if(seen.has(k)) continue; seen.add(k); q.push([nx,ny]);
+        }
+      }
+      return false;
+    }
+    placeCoins(k){
+      this.coins = new Set();
+      let tries=0; const max=1000;
+      while(this.coins.size<k && tries++<max){
+        const x = Math.floor(Math.random()*this.N);
+        const y = Math.floor(Math.random()*this.N);
+        const key=x+","+y;
+        if ((x===this.start.x&&y===this.start.y)||(x===this.goal.x&&y===this.goal.y)) continue;
+        if (this.haz[y][x]) continue; // no coins on hazards
+        this.coins.add(key);
+      }
+    }
+    resetDiscovery(){
+      const N=this.N;
+      this.known = Array.from({length:N},()=>Array.from({length:N},()=>0)); // 0 unknown,1 seen-safe,2 seen-hazard,3 coin-seen
+      this.visit = Array.from({length:N},()=>Array.from({length:N},()=>0)); // counts
+      // Model cell-wise hazard frequency estimate (not part of core Dyna-Q, but nice viz)
+      if(!this.modelCell){
+        this.modelCell = Array.from({length:N},()=>Array.from({length:N},()=>({haz:0,safe:0})));
+      }
+    }
+    revealAround(x,y){
+      let newlySafe=0;
+      for(let dy=-1; dy<=1; dy++){
+        for(let dx=-1; dx<=1; dx++){
+          const nx=x+dx, ny=y+dy; if(nx<0||ny<0||nx>=this.N||ny>=this.N) continue;
+          const was = this.known[ny][nx];
+          if (this.haz[ny][nx]){
+            this.known[ny][nx]=2; this.modelCell[ny][nx].haz++;
+          } else {
+            this.known[ny][nx]= this.coins.has(nx+","+ny) ? 3 : 1; this.modelCell[ny][nx].safe++;
+            if (was===0) newlySafe++;
+          }
+        }
+      }
+      return newlySafe;
+    }
+    riskProb(x,y){
+      const s=this.modelCell[y][x]; const total=s.haz+s.safe; if(total===0) return this.prior[y][x];
+      return s.haz/total;
+    }
+  }
+
+  // ===== Agent (Dyna-Q) =====
+  function keySA(s,a){ return s+"|"+a; }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b,v)); }
+
+  class Agent {
+    constructor(room){
+      this.room = room;
+      this.reset();
+      this.Q = new Map();
+      this.Model = new Map();
+      this.episodes=0;
+      this.stats=[]; // last N episode summaries
+    }
+    reset(){
+      this.x = this.room.start.x; this.y = this.room.start.y;
+      this.hasKey=false; this.steps=0; this.done=false; this.return=0;
+      // Reveal local area
+      this.newlyRevealed = this.room.revealAround(this.x,this.y);
+    }
+    encodeState(){
+      const N=this.room.N;
+      // Coarse bins 5x5 → bucket x,y to 0..4
+      const bx = Math.floor(this.x / (N/5));
+      const by = Math.floor(this.y / (N/5));
+      // 4-neighborhood (U,D,L,R): 0 unknown,1 safe,2 hazard
+      const K=this.room.known; const g=(x,y)=> (x<0||y<0||x>=N||y>=N)?2: (K[y][x]===0?0:(K[y][x]===2?2:1));
+      const u=g(this.x,this.y-1), d=g(this.x,this.y+1), l=g(this.x-1,this.y), r=g(this.x+1,this.y);
+      const key = `b${bx}${by}|${u}${d}${l}${r}|k${this.hasKey?1:0}`;
+      return key;
+    }
+    chooseAction(eps){
+      const A=[0,1,2,3,4]; // U,D,L,R,Wait
+      if(Math.random()<eps) return A[Math.floor(Math.random()*A.length)];
+      const s=this.encodeState();
+      let bestA=0, bestQ=-1e9;
+      for(const a of A){ const q=this.Q.get(keySA(s,a)) ?? 0; if(q>bestQ){bestQ=q; bestA=a;} }
+      return bestA;
+    }
+    step(env, cfg){
+      if(this.done) return;
+      const s=this.encodeState();
+      const a=this.chooseAction(cfg.eps);
+      let nx=this.x, ny=this.y;
+      if(a===0) ny--; else if(a===1) ny++; else if(a===2) nx--; else if(a===3) nx++;
+      nx=clamp(nx,0,env.N-1); ny=clamp(ny,0,env.N-1);
+
+      let r = CFG.STEP_PENALTY; let terminal=false;
+      // Move and interact
+      if(!(nx===this.x && ny===this.y)){
+        this.x=nx; this.y=ny; env.visit[ny][nx]++;
+        const newly=env.revealAround(nx,ny);
+        if(cfg.shaping && newly>0) r += newly * 1; // shaping per new safe reveal
+      }
+      const cellKey=nx+","+ny;
+      if(env.haz[ny][nx]){ r += CFG.PENALTY_HAZARD; terminal=true; }
+      if(nx===env.goal.x && ny===env.goal.y){ r += CFG.REWARD_GOAL; terminal=true; }
+      if(env.coins.has(cellKey)){
+        r += 5; env.coins.delete(cellKey); this.hasKey=true;
+      }
+
+      // TD update
+      const s2 = this.encodeState();
+      const bestNext = Math.max(0,
+        (this.Q.get(keySA(s2,0))??0), (this.Q.get(keySA(s2,1))??0), (this.Q.get(keySA(s2,2))??0), (this.Q.get(keySA(s2,3))??0), (this.Q.get(keySA(s2,4))??0)
+      );
+      const qa = this.Q.get(keySA(s,a)) ?? 0;
+      const td = r + cfg.gamma * (terminal?0:bestNext) - qa;
+      this.Q.set(keySA(s,a), qa + cfg.alpha * td);
+
+      // Model update (store last result)
+      const mk = keySA(s,a);
+      const entry = this.Model.get(mk) || {sPrime:s2, r:0, seen:0};
+      entry.sPrime = s2; entry.r = r; entry.seen++;
+      this.Model.set(mk, entry);
+
+      // Planning
+      if(cfg.plan>0 && this.Model.size>0){
+        const keys = _tmp_getModelKeys(this.Model);
+        for(let i=0;i<cfg.plan;i++){
+          const mk2 = keys[(Math.random()*keys.length)|0];
+          const e = this.Model.get(mk2); if(!e) continue;
+          const [ps, pa] = mk2.split('|'); // ps is state string, pa is action index as string
+          const best2 = Math.max(0,
+            (this.Q.get(keySA(e.sPrime,0))??0), (this.Q.get(keySA(e.sPrime,1))??0), (this.Q.get(keySA(e.sPrime,2))??0), (this.Q.get(keySA(e.sPrime,3))??0), (this.Q.get(keySA(e.sPrime,4))??0)
+          );
+          const qa2 = this.Q.get(keySA(ps, +pa)) ?? 0;
+          const td2 = e.r + cfg.gamma * best2 - qa2;
+          this.Q.set(keySA(ps, +pa), qa2 + cfg.alpha * td2);
+        }
+      }
+
+      this.steps++;
+      this.return += r;
+      if(terminal || this.steps>=CFG.EPISODE_STEP_LIMIT){
+        this.done = true;
+      }
+    }
+  }
+  function _tmp_getModelKeys(m){ // performance helper to avoid iterator alloc per step
+    if(!m._keys || m._keysVersion !== m.size){
+      m._keys = Array.from(m.keys());
+      m._keysVersion = m.size;
+    }
+    return m._keys;
+  }
+
+  // ===== Runner & UI =====
+  const world = document.getElementById('world');
+  const visit = document.getElementById('visit');
+  const risk = document.getElementById('risk');
+  const wctx = world.getContext('2d');
+  const vctx = visit.getContext('2d');
+  const rctx = risk.getContext('2d');
+
+  const ui = {
+    eps: document.getElementById('eps'),
+    alpha: document.getElementById('alpha'),
+    gamma: document.getElementById('gamma'),
+    plan: document.getElementById('plan'),
+    speed: document.getElementById('speed'),
+    shaping: document.getElementById('shaping'),
+    showModel: document.getElementById('showModel'),
+    valEps: document.getElementById('valEps'),
+    valAlpha: document.getElementById('valAlpha'),
+    valGamma: document.getElementById('valGamma'),
+    valPlan: document.getElementById('valPlan'),
+    valSpeed: document.getElementById('valSpeed'),
+    stats: document.getElementById('stats'),
+    btnResetAgent: document.getElementById('btnResetAgent'),
+    btnResetWorld: document.getElementById('btnResetWorld'),
+    btnPause: document.getElementById('btnPause')
+  };
+
+  const cfg = {
+    eps: +ui.eps.value,
+    alpha: +ui.alpha.value,
+    gamma: +ui.gamma.value,
+    plan: +ui.plan.value,
+    speed: +ui.speed.value,
+    shaping: ui.shaping.checked
+  };
+
+  function bindSliders(){
+    const bind = (el, out, key, fmt=v=>v)=>{
+      const update=()=>{ cfg[key]= (key==='eps'||key==='alpha'||key==='gamma')? +el.value : +el.value; out.textContent=fmt(el.value); };
+      el.addEventListener('input', update); update();
+    };
+    bind(ui.eps, ui.valEps, 'eps', v=>(+v).toFixed(2));
+    bind(ui.alpha, ui.valAlpha, 'alpha', v=>(+v).toFixed(2));
+    bind(ui.gamma, ui.valGamma, 'gamma', v=>(+v).toFixed(3));
+    bind(ui.plan, ui.valPlan, 'plan', v=>v);
+    bind(ui.speed, ui.valSpeed, 'speed', v=>v);
+    ui.shaping.addEventListener('change', ()=> cfg.shaping = ui.shaping.checked);
+  }
+
+  let room = new Room(CFG.N);
+  let agent = new Agent(room);
+  let running = true; let lastTick=0, acc=0; // fixed step by speed
+
+  // Episode control
+  function startEpisode(newWorld=false){
+    if(newWorld){ room = new Room(CFG.N); agent.room = room; }
+    else { room.resetDiscovery(); }
+    agent.reset();
+    // Mark visit start
+    room.visit[agent.y][agent.x]++;
+  }
+
+  // Stats
+  const EP_WIN = 50;
+  let epCount=0; let wins=0; let stepsSum=0; let retSum=0;
+  function recordEpisode(){
+    epCount++;
+    const win = (agent.x===room.goal.x && agent.y===room.goal.y && agent.done);
+    if(win) wins++;
+    stepsSum += agent.steps;
+    retSum += agent.return;
+    agent.stats.push({win, steps:agent.steps, ret:agent.return});
+    if(agent.stats.length>EP_WIN){
+      const old=agent.stats.shift(); if(old.win) wins--; stepsSum-=old.steps; retSum-=old.ret; epCount--; // windowed
+    }
+  }
+  function renderStats(){
+    const total = agent.stats.length || 1;
+    const sr = (wins/Math.max(1,total))*100;
+    const avgSteps = stepsSum/Math.max(1,total);
+    const avgRet = retSum/Math.max(1,total);
+    ui.stats.innerHTML = `Episodes (window ${EP_WIN}): <b>${total}</b><br>`+
+      `Success rate: <b>${sr.toFixed(1)}%</b><br>`+
+      `Avg steps to end: <b>${avgSteps.toFixed(1)}</b><br>`+
+      `Avg return: <b>${avgRet.toFixed(1)}</b>`;
+  }
+
+  // Renderers
+  function drawWorld(){
+    const N=room.N; const W=world.width; const H=world.height; const cs=Math.floor(Math.min(W,H)/N);
+    wctx.clearRect(0,0,W,H);
+    // grid bg
+    for(let y=0;y<N;y++){
+      for(let x=0;x<N;x++){
+        const k=room.known[y][x];
+        let c = '#0e1838';
+        if(k===0) c = '#0e1838';
+        else if(k===1) c = '#16275a';
+        else if(k===2) c = '#3a0f22';
+        else if(k===3) c = '#1d315e';
+        wctx.fillStyle=c;
+        wctx.fillRect(x*cs, y*cs, cs-1, cs-1);
+        // coins if seen
+        if(k===3){
+          wctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--coin').trim();
+          wctx.beginPath(); wctx.arc(x*cs+cs/2, y*cs+cs/2, cs*0.18, 0, Math.PI*2); wctx.fill();
+        }
+      }
+    }
+    // start & goal
+    const colStart=getComputedStyle(document.documentElement).getPropertyValue('--start').trim();
+    const colGoal=getComputedStyle(document.documentElement).getPropertyValue('--goal').trim();
+    wctx.fillStyle=colStart; wctx.fillRect(room.start.x*cs, room.start.y*cs, cs-1, cs-1);
+    wctx.fillStyle=colGoal; wctx.fillRect(room.goal.x*cs, room.goal.y*cs, cs-1, cs-1);
+    // agent
+    wctx.fillStyle='#e8eefc';
+    wctx.beginPath(); wctx.arc(agent.x*cs+cs/2, agent.y*cs+cs/2, cs*0.28, 0, Math.PI*2); wctx.fill();
+  }
+  function drawVisitHeatmap(){
+    const N=room.N; const cs=visit.width/N; vctx.clearRect(0,0,visit.width,visit.height);
+    let vmax=1; for(let y=0;y<N;y++) for(let x=0;x<N;x++) vmax=Math.max(vmax, room.visit[y][x]);
+    for(let y=0;y<N;y++){
+      for(let x=0;x<N;x++){
+        const v=room.visit[y][x]/vmax; // 0..1
+        const g = Math.floor(20 + v*200);
+        vctx.fillStyle = `rgb(${g}, ${g}, ${g+30})`;
+        vctx.fillRect(x*cs, y*cs, cs, cs);
+      }
+    }
+  }
+  function drawRiskHeatmap(){
+    const N=room.N; const cs=risk.width/N; rctx.clearRect(0,0,risk.width,risk.height);
+    for(let y=0;y<N;y++){
+      for(let x=0;x<N;x++){
+        const p = room.riskProb(x,y); // 0..1
+        const r = Math.floor(30 + p*225);
+        const b = Math.floor(255 - p*210);
+        rctx.fillStyle = `rgb(${r},40,${b})`;
+        rctx.fillRect(x*cs, y*cs, cs, cs);
+      }
+    }
+  }
+
+  function tick(dt){
+    // Fixed step based on cfg.speed
+    acc += dt;
+    const stepMs = 1000/Math.max(1,cfg.speed);
+    while(acc>=stepMs){
+      acc -= stepMs;
+      if(running){
+        // run one environment step
+        if(agent.done){
+          // record & start new episode (same world to leverage model)
+          recordEpisode();
+          agent.episodes++;
+          startEpisode(false);
+        } else {
+          agent.step(room, cfg);
+        }
+      }
+    }
+    // render
+    drawWorld(); drawVisitHeatmap(); if(ui.showModel.checked) drawRiskHeatmap(); else { rctx.clearRect(0,0,risk.width,risk.height); }
+    renderStats();
+    requestAnimationFrame(loop);
+  }
+  function loop(ts){
+    if(!lastTick) lastTick = ts; const dt = ts - lastTick; lastTick = ts; tick(dt);
+  }
+
+  // UI buttons
+  ui.btnResetAgent.addEventListener('click', ()=>{ agent.reset(); });
+  ui.btnResetWorld.addEventListener('click', ()=>{ startEpisode(true); });
+  ui.btnPause.addEventListener('click', ()=>{ running=!running; ui.btnPause.textContent = running? 'Pause' : 'Resume'; });
+
+  // Setup
+  bindSliders();
+  startEpisode(true);
+  requestAnimationFrame(loop);
+
+  // Resize world canvas to keep it crisp on HiDPI while staying square
+  function resizeWorld(){
+    const rect = world.getBoundingClientRect();
+    const size = Math.min(rect.width, rect.width); // square
+    const dpr = Math.max(1, window.devicePixelRatio||1);
+    world.width = Math.floor(size*dpr);
+    world.height = Math.floor(size*dpr);
+  }
+  const ro = new ResizeObserver(()=>{ resizeWorld(); drawWorld(); });
+  ro.observe(world);
+  resizeWorld();
+})();
+</script>
+</body>
+</html>
